@@ -23,6 +23,7 @@ import com.intellij.openapi.application.WriteAction
 import com.intellij.openapi.diagnostic.logger
 import com.intellij.openapi.externalSystem.model.task.ExternalSystemTaskType
 import com.intellij.openapi.externalSystem.service.internal.ExternalSystemProcessingManager
+import com.intellij.openapi.externalSystem.service.execution.ExternalSystemJdkUtil
 import com.intellij.openapi.externalSystem.util.ExternalSystemApiUtil
 import com.intellij.openapi.module.ModuleManager
 import com.intellij.openapi.project.Project
@@ -32,6 +33,7 @@ import com.intellij.openapi.projectRoots.Sdk
 import com.intellij.openapi.projectRoots.SdkTypeId
 import com.intellij.openapi.projectRoots.SimpleJavaSdkType
 import com.intellij.openapi.projectRoots.impl.SdkConfigurationUtil
+import com.intellij.openapi.roots.ProjectRootManager
 import com.intellij.openapi.util.io.FileUtil
 import net.javaru.iip.frc.run.findWpiLibJdkHome
 import net.javaru.iip.frc.util.isGradleProject
@@ -62,7 +64,10 @@ fun ensureGradleJvmIsWpiLibJdk(project: Project, afterwards: (() -> Unit)? = nul
         if (project.isDisposed) return@executeOnPooledThread
         val jdkHome = project.findWpiLibJdkHome()
         val jdkHomePath = jdkHome?.let { FileUtil.toSystemIndependentName(it.toString()) }
-        val setJvm = jdkHome != null && jdkHomePath != null && PropertiesComponent.getInstance(project).getValue(gradleJvmSetToWpiLibJdkKey) != jdkHomePath
+        // The JDK is also set again when the Gradle JVM no longer resolves. The marker is stored with the project, but the JDKs with
+        // the IDE, so a new IDE version with fresh settings (or another IDE opening the project) has no such JDK
+        val setJvm = jdkHome != null && jdkHomePath != null &&
+                     (PropertiesComponent.getInstance(project).getValue(gradleJvmSetToWpiLibJdkKey) != jdkHomePath || isGradleJvmUnresolved(project))
         if (!setJvm && afterwards == null) return@executeOnPooledThread
         ApplicationManager.getApplication().invokeLater({
             if (setJvm) setGradleJvm(project, jdkHome!!, jdkHomePath!!)
@@ -87,6 +92,24 @@ fun syncWpiLibProjectIfNotImported(project: Project)
     if (ExternalSystemProcessingManager.getInstance().hasTaskOfTypeInProgress(ExternalSystemTaskType.RESOLVE_PROJECT, project)) return
     logger.info("[FRC] The WPILib project '${project.name}' is linked to Gradle, but has no modules imported from Gradle. Syncing the Gradle project.")
     project.reimportGradleProject()
+}
+
+/**
+ * Whether the Gradle JVM of any of the project's linked Gradle projects names a JDK the IDE does not have, or is the project JDK
+ * when the project has none (e.g. it names a JDK the IDE does not have). Other macros (e.g. JAVA_HOME) are treated as resolved.
+ */
+private fun isGradleJvmUnresolved(project: Project): Boolean = ApplicationManager.getApplication().runReadAction<Boolean> {
+    if (project.isDisposed) return@runReadAction false
+    val jdkTable = ProjectJdkTable.getInstance()
+    GradleSettings.getInstance(project).linkedProjectsSettings.any {
+        val gradleJvm = it.gradleJvm
+        when
+        {
+            gradleJvm == null || gradleJvm == ExternalSystemJdkUtil.USE_PROJECT_JDK -> ProjectRootManager.getInstance(project).projectSdk == null
+            gradleJvm.startsWith("#")                                              -> false
+            else                                                                   -> jdkTable.findJdk(gradleJvm) == null
+        }
+    }
 }
 
 private fun setGradleJvm(project: Project, jdkHome: Path, jdkHomePath: String)
